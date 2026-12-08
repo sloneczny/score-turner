@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<!-- 画面の幅に合わせて表示し、指での拡大（ピンチ）を禁止する -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>譜めくり</title>
+<!-- アプリとしてインストールするための情報 -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<meta name="theme-color" content="#000000">
+<style>
+  /* ===== 見た目の設定 ===== */
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;          /* 楽譜のまわりは黒 */
+    overflow: hidden;          /* スクロールさせない */
+    touch-action: none;        /* ピンチ拡大・スクロールなど、指の操作をブラウザに処理させない */
+    overscroll-behavior: none; /* 端で画面がびよーんと動くのを止める */
+    user-select: none;         /* 長押しで文字が選択されないようにする */
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+    font-family: "Segoe UI", "Yu Gothic UI", sans-serif;
+  }
+
+  /* 楽譜を表示する場所。画面いっぱいに広げて、中央に楽譜を置く */
+  #stage {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #page {
+    display: block;
+    background: #fff;
+  }
+
+  /* 最初に表示する案内画面 */
+  #welcome {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 24px;
+    color: #ccc;
+    text-align: center;
+    padding: 16px;
+    box-sizing: border-box;
+  }
+  #welcome h1 { margin: 0; font-size: 28px; font-weight: 600; color: #fff; }
+  #welcome p  { margin: 0; font-size: 16px; line-height: 1.8; }
+
+  /* 「PDFを開く」ボタン */
+  #openBtn {
+    font-size: 22px;
+    padding: 16px 40px;
+    border: none;
+    border-radius: 12px;
+    background: #3b82f6;
+    color: #fff;
+    cursor: pointer;
+  }
+  /* PDFを開いたあとは、左上に小さく薄く表示する */
+  body.loaded #openBtn {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    font-size: 13px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    background: rgba(80, 80, 80, 0.35);
+    color: rgba(255, 255, 255, 0.7);
+    z-index: 10;
+  }
+  body.loaded #welcome h1,
+  body.loaded #welcome p { display: none; }
+  body.loaded #welcome { pointer-events: none; } /* 案内画面がタップの邪魔をしないようにする */
+  body.loaded #openBtn { pointer-events: auto; }
+
+  /* 右下のページ番号「3 / 5」 */
+  #pageNum {
+    position: fixed;
+    right: 10px;
+    bottom: 8px;
+    font-size: 14px;
+    color: rgba(255, 255, 255, 0.75);
+    background: rgba(0, 0, 0, 0.45);
+    padding: 2px 8px;
+    border-radius: 6px;
+    pointer-events: none;
+    display: none;
+  }
+  body.loaded #pageNum { display: block; }
+
+  /* エラーなどのお知らせ */
+  #message {
+    position: fixed;
+    left: 50%;
+    bottom: 40px;
+    transform: translateX(-50%);
+    max-width: calc(100% - 32px);
+    background: rgba(200, 40, 40, 0.9);
+    color: #fff;
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-size: 15px;
+    display: none;
+    z-index: 20;
+  }
+</style>
+</head>
+<body>
+
+<div id="stage"><canvas id="page"></canvas></div>
+
+<div id="welcome">
+  <h1>譜めくり</h1>
+  <p>
+    画面の右側をタップ → 次のページ<br>
+    画面の左側（左3分の1）をタップ → 前のページ<br>
+    キーボード：スペース・→・↓・PageDown で次、←・↑・PageUp で前
+  </p>
+  <button id="openBtn" type="button">PDFを開く</button>
+</div>
+
+<div id="pageNum"></div>
+<div id="message"></div>
+
+<!-- PDFを読むための部品（PDF.js 3.11.174）を、同じフォルダの lib/ から読み込む -->
+<input id="fileInput" type="file" accept="application/pdf,.pdf" hidden>
+<script src="lib/pdf.min.js"></script>
+
+<script>
+// ============================================================
+// 準備
+// ============================================================
+const canvas    = document.getElementById("page");
+const ctx       = canvas.getContext("2d");
+const openBtn   = document.getElementById("openBtn");
+const fileInput = document.getElementById("fileInput");
+const pageNumEl = document.getElementById("pageNum");
+const messageEl = document.getElementById("message");
+
+// PDF.js が読み込めなかったとき（lib フォルダが見つからないときなど）
+if (!window.pdfjsLib) {
+  showMessage("PDFを読む部品を読み込めませんでした。index.html と同じ場所に lib フォルダがあるか確認してください。");
+} else {
+  // PDF.js の作業用部品の場所を指定する
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "lib/pdf.worker.min.js";
+}
+
+// アプリの状態
+let pdf = null;          // 開いているPDF
+let current = 1;         // いま表示しているページ番号
+let total = 0;           // 全ページ数
+let cache = new Map();   // 描き終わったページを取っておく場所（ページ番号 → 描画結果）
+let showToken = 0;       // 連打されたとき、最後の操作だけを反映するための番号
+
+// ============================================================
+// PDFファイルを開く
+// ============================================================
+openBtn.addEventListener("click", () => fileInput.click());
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files[0];
+  fileInput.value = "";  // 同じファイルをもう一度選んでも反応するようにする
+  if (!file || !window.pdfjsLib) return;
+
+  try {
+    const data = await file.arrayBuffer();
+    const newPdf = await pdfjsLib.getDocument({ data }).promise;
+
+    // 前に開いていたPDFがあれば片付ける
+    if (pdf) pdf.destroy();
+    pdf = newPdf;
+    total = pdf.numPages;
+    current = 1;
+    cache = new Map();
+
+    document.body.classList.add("loaded");
+    openBtn.blur();  // ボタンにキー操作が吸われないようにする
+    hideMessage();
+    show(current);
+  } catch (err) {
+    console.error(err);
+    showMessage("PDFを開けませんでした。別のファイルを試してください。");
+  }
+});
+
+// ============================================================
+// ページを描く
+// ============================================================
+
+// 指定したページを、画面に収まる大きさで「見えない紙」に描く。
+// 一度描いたページは取っておいて、次からはすぐ使えるようにする。
+function renderPage(n) {
+  if (cache.has(n)) return cache.get(n);
+
+  const job = (async () => {
+    const page = await pdf.getPage(n);
+
+    // 画面の幅と高さに、ページ全体がちょうど収まる倍率を計算する
+    const base  = page.getViewport({ scale: 1 });
+    const scale = Math.min(window.innerWidth / base.width, window.innerHeight / base.height);
+
+    // Surface の細かい画面に合わせて、きめ細かく描く（ぼやけ防止）
+    const dpr = window.devicePixelRatio || 1;
+    const viewport = page.getViewport({ scale: scale * dpr });
+
+    const off = document.createElement("canvas");
+    off.width  = Math.floor(viewport.width);
+    off.height = Math.floor(viewport.height);
+    const offCtx = off.getContext("2d");
+    offCtx.fillStyle = "#fff";
+    offCtx.fillRect(0, 0, off.width, off.height);
+
+    await page.render({ canvasContext: offCtx, viewport }).promise;
+
+    // 画面上での見た目の大きさ
+    off.cssWidth  = Math.floor(viewport.width  / dpr);
+    off.cssHeight = Math.floor(viewport.height / dpr);
+    return off;
+  })();
+
+  cache.set(n, job);
+  // 失敗したときは取っておかない（次にもう一度試せるように）
+  job.catch(() => { if (cache.get(n) === job) cache.delete(n); });
+  return job;
+}
+
+// 指定したページを画面に表示する
+async function show(n) {
+  if (!pdf) return;
+  const myToken = ++showToken;
+  const myPdf = pdf;
+  updatePageNum();
+
+  try {
+    const off = await renderPage(n);
+    // 待っている間に別のページに移っていたら、何もしない
+    if (myToken !== showToken || myPdf !== pdf) return;
+
+    // 見えない紙の絵を、表示用の紙に写す
+    canvas.width  = off.width;
+    canvas.height = off.height;
+    canvas.style.width  = off.cssWidth  + "px";
+    canvas.style.height = off.cssHeight + "px";
+    ctx.drawImage(off, 0, 0);
+  } catch (err) {
+    if (myPdf !== pdf) return;
+    console.error(err);
+    showMessage("ページを表示できませんでした。");
+    return;
+  }
+
+  // 次のページ（と前のページ）を裏で先に描いておく
+  if (n + 1 <= total) renderPage(n + 1);
+  if (n - 1 >= 1)     renderPage(n - 1);
+
+  // 遠いページの描画結果は捨てて、メモリを節約する
+  for (const key of cache.keys()) {
+    if (Math.abs(key - n) > 2) cache.delete(key);
+  }
+}
+
+function updatePageNum() {
+  pageNumEl.textContent = current + " / " + total;
+}
+
+// ============================================================
+// ページ送り
+// ============================================================
+function next() {
+  if (!pdf || current >= total) return;  // 最後のページでは止まる
+  current++;
+  show(current);
+}
+
+function prev() {
+  if (!pdf || current <= 1) return;      // 最初のページでは止まる
+  current--;
+  show(current);
+}
+
+// 画面タップ：左3分の1なら前へ、それ以外は次へ
+document.addEventListener("pointerdown", (e) => {
+  if (!pdf) return;
+  if (!e.isPrimary) return;                    // 2本目以降の指は無視する
+  if (e.button !== undefined && e.button > 0) return;  // 右クリックなどは無視する
+  if (e.target.closest("button")) return;      // ボタンを押したときは無視する
+
+  if (e.clientX < window.innerWidth / 3) prev();
+  else next();
+});
+
+// キーボード
+document.addEventListener("keydown", (e) => {
+  if (!pdf) return;
+  switch (e.key) {
+    case " ":
+    case "ArrowRight":
+    case "ArrowDown":
+    case "PageDown":
+      e.preventDefault();
+      next();
+      break;
+    case "ArrowLeft":
+    case "ArrowUp":
+    case "PageUp":
+      e.preventDefault();
+      prev();
+      break;
+  }
+});
+
+// ============================================================
+// 拡大・スクロールを止める
+// ============================================================
+// Ctrl + マウスホイール（タッチパッドのピンチもこれになる）での拡大を止める
+document.addEventListener("wheel", (e) => {
+  e.preventDefault();
+}, { passive: false });
+
+// 指2本以上の操作（ピンチ）を止める
+document.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+}, { passive: false });
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+// 長押しで出るメニューを止める
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// ============================================================
+// 画面の大きさが変わったとき（画面の回転など）は描き直す
+// ============================================================
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (!pdf) return;
+    cache = new Map();   // 古い大きさで描いたものは捨てる
+    show(current);
+  }, 150);
+});
+
+// ============================================================
+// お知らせ表示
+// ============================================================
+let messageTimer = null;
+function showMessage(text) {
+  messageEl.textContent = text;
+  messageEl.style.display = "block";
+  clearTimeout(messageTimer);
+  messageTimer = setTimeout(hideMessage, 6000);
+}
+function hideMessage() {
+  messageEl.style.display = "none";
+}
+
+// ============================================================
+// オフライン対応（Service Worker の登録）
+// https:// や localhost で開いたときだけ働く。
+// ダブルクリックで開いたとき（file://）は何もしない。
+// ============================================================
+if ("serviceWorker" in navigator && location.protocol !== "file:") {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch((err) => console.error(err));
+  });
+}
+</script>
+</body>
+</html>

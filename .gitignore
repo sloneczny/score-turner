@@ -1,0 +1,13 @@
+# 楽譜PDFは絶対にアップロードしない（大文字の .PDF も含む）
+*.pdf
+*.PDF
+
+# 開発ログは個人的なメモなので、このPCの中だけに残す
+*開発ログ*.txt
+
+# Windows が勝手に作るファイル
+Thumbs.db
+desktop.ini
+
+# Claude Code のテスト用設定
+.claude/
